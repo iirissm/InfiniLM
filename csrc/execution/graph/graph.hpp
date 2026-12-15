@@ -64,6 +64,7 @@ public:
         size_t host_segments = 0;
         bool capture_attempted = false;
         std::string fallback_reason;
+        size_t eager_model_steps = 0;
     };
 
     Graph();
