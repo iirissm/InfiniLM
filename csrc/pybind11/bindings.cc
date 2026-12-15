@@ -36,7 +36,10 @@ PYBIND11_MODULE(_infinilm, m) {
             || input->shape() != output->shape()
             || !checkpoint_float(input->dtype()) || !checkpoint_float(output->dtype())) {
             throw std::invalid_argument("checkpoint Cast requires matching CPU shapes and FP32/FP16/BF16 tensors");
-}
+        }
+        if (input->numel() && input->data() == output->data() && input->dtype() != output->dtype()) {
+            throw std::invalid_argument("Checkpoint conversion cannot change the dtype in place.");
+        }
         const infini::ops::Tensor input_view{input->view()};
         const infini::ops::Tensor output_view{output->view()};
         infini::ops::Cast::Call(input_view, output_view); }, py::arg("input"), py::arg("output"), py::call_guard<py::gil_scoped_release>());
