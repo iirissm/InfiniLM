@@ -18,6 +18,17 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#ifdef INFINILM_ENABLE_MOORE_VIDEONSA
+#include "nsa_local.muh"
+#include <base/add.h>
+#include <base/cast.h>
+#include <base/gelu.h>
+#include <base/importance_score_topk.h>
+#include <base/mean_pool_kv.h>
+#include <base/nsa_selected_attention.h>
+#include <base/pad.h>
+#include <cstring>
+#endif
 
 namespace infinilm::models::videonsa {
 
@@ -132,6 +143,183 @@ std::pair<infinilm::runtime::Tensor, infinilm::runtime::Tensor> apply_mrope(infi
     return {q_out->view(q->shape()), k_out->view(k->shape())};
 }
 
+#ifdef INFINILM_ENABLE_MOORE_VIDEONSA
+infinilm::runtime::Tensor cast_tensor(infinilm::runtime::Runtime &runtime,
+                                      const infinilm::runtime::Tensor &input,
+                                      const infinilm::runtime::DataType &dtype) {
+    auto source = input->contiguous(runtime);
+    auto output = infinilm::runtime::Tensor::empty(runtime, source->shape(), dtype);
+    infinilm::execution::submit<infini::ops::Cast>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Cast::DefaultConfig(runtime.device().type()), source, output);
+    return output;
+}
+
+infinilm::runtime::Tensor scalar_tensor(infinilm::runtime::Runtime &runtime,
+                                        float value,
+                                        const infinilm::runtime::DataType &dtype) {
+    auto output = infinilm::runtime::Tensor::empty(runtime, {1}, dtype);
+    auto cpu = infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu};
+    if (dtype == infinilm::runtime::DataType::kFloat32) {
+        auto host = infinilm::runtime::Tensor::from_blob(&value, {1}, dtype, cpu);
+        output->copy_from(runtime, host);
+    } else if (dtype == infinilm::runtime::DataType::kBFloat16) {
+        uint16_t rounded = f32_to_bf16(value);
+        auto host = infinilm::runtime::Tensor::from_blob(&rounded, {1}, dtype, cpu);
+        output->copy_from(runtime, host);
+    } else {
+        throw std::runtime_error("VideoNSA scalar Tensor supports FP32/BF16 only");
+    }
+    runtime.syncStream();
+    return output;
+}
+
+void expand_video_nsa_heads(infinilm::runtime::Runtime &runtime,
+                            const infinilm::runtime::Tensor &source,
+                            const infinilm::runtime::Tensor &expanded) {
+    if (source->size(2) != 28) {
+        throw std::runtime_error("VideoNSA requires 28 query heads before NSA expansion");
+    }
+    // Pad to 64 first, then fill the second 28-head slice with the same queries.
+    infinilm::execution::submit<infini::ops::Pad>(
+        runtime, infini::ops::Pad::DefaultConfig(runtime.device().type()), source,
+        std::vector<int64_t>{0, 0, 0, 36, 0, 0, 0, 0},
+        std::string{"constant"}, std::optional<double>{0.0}, expanded);
+    expanded->narrow({{2, 28, 28}})->copy_from(runtime, source);
+}
+
+infinilm::runtime::Tensor moore_mean_pool_blocks(infinilm::runtime::Runtime &runtime,
+                                           const infinilm::runtime::Tensor &x,
+                                           size_t block_size) {
+    // MeanPoolKv owns full-block and partial-tail divisors. Its public contract
+    // currently accepts FP32, so preserve BF16 model inputs by casting only at
+    // this operator boundary and casting pooled values back afterwards.
+    auto x4 = x->unsqueeze(0);
+    auto x32 = cast_tensor(runtime, x4, infinilm::runtime::DataType::kFloat32);
+    const size_t blocks = (x->size(0) + block_size - 1) / block_size;
+    auto pooled32 = infinilm::runtime::Tensor::empty(
+        runtime, {1, blocks, x->size(1), x->size(2)}, infinilm::runtime::DataType::kFloat32);
+    infinilm::execution::submit<infini::ops::MeanPoolKv>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::MeanPoolKv::DefaultConfig(runtime.device().type()),
+        x32, static_cast<int64_t>(block_size), pooled32);
+    return cast_tensor(runtime, pooled32, x->dtype())->squeeze(0);
+}
+
+infinilm::runtime::Tensor nsa_selected_attention(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q,
+    const infinilm::runtime::Tensor &k, const infinilm::runtime::Tensor &v,
+    const infinilm::runtime::Tensor &indices, size_t block_size, float scale) {
+    auto raw = infinilm::runtime::Tensor::empty(
+        runtime, {q->size(0), q->size(1), q->size(2), q->size(3) + 1},
+        infinilm::runtime::DataType::kFloat32);
+    infinilm::execution::submit<infini::ops::NsaSelectedAttention>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::NsaSelectedAttention::DefaultConfig(runtime.device().type()),
+        q->contiguous(runtime), k->contiguous(runtime), v->contiguous(runtime),
+        indices->contiguous(runtime), static_cast<int64_t>(block_size),
+        static_cast<double>(scale), raw);
+    return raw;
+}
+
+infinilm::runtime::Tensor local_attention(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q,
+    const infinilm::runtime::Tensor &k, const infinilm::runtime::Tensor &v,
+    size_t span, float scale, float *lse = nullptr) {
+    if (q->size(0) != 1 || q->size(3) != 128 ||
+        q->dtype() != infinilm::runtime::DataType::kBFloat16) {
+        throw std::runtime_error("VideoNSA local attention requires one BF16 sequence with head size 128");
+    }
+    auto out = infinilm::runtime::Tensor::empty(runtime, q->shape(), q->dtype());
+    infini::rt::DeviceGuard device_guard{runtime.device().type(), runtime.device().index(), true};
+    launch_videonsa_local(q->data(), k->data(), v->data(), out->data(), lse,
+                          q->size(1), q->size(2), k->size(2), span, scale,
+                          reinterpret_cast<musaStream_t>(runtime.stream()));
+    return out;
+}
+
+infinilm::runtime::Tensor nsa_importance_topk(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &q,
+    const infinilm::runtime::Tensor &kcmp, const infinilm::runtime::Tensor &lse, float scale) {
+    constexpr int64_t top_k = 32;
+    const size_t elements = q->size(0) * q->size(1) * kcmp->size(2) * top_k;
+    auto storage = infinilm::runtime::Tensor::empty(
+        runtime, {elements * sizeof(int32_t)}, infinilm::runtime::DataType::kUInt8);
+    infinilm::execution::submit<infini::ops::ImportanceScoreTopk>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::ImportanceScoreTopk::DefaultConfig(runtime.device().type()),
+        q, kcmp, lse, static_cast<int64_t>(kNsaBlockSize),
+        static_cast<double>(scale), int64_t{0}, top_k, false,
+        storage);
+    std::shared_ptr<void> owner(storage->shared_from_this(), storage->data());
+    return infinilm::runtime::Tensor::from_blob(
+        storage->data(), {q->size(0), q->size(1), kcmp->size(2), top_k},
+        infinilm::runtime::DataType::kInt32, runtime.device(), std::move(owner));
+}
+
+infinilm::runtime::Tensor upload_bf16(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Shape &shape,
+    std::vector<uint16_t> &values) {
+    auto result = infinilm::runtime::Tensor::empty(runtime, shape, infinilm::runtime::DataType::kBFloat16);
+    auto host = infinilm::runtime::Tensor::from_blob(
+        values.data(), shape, infinilm::runtime::DataType::kBFloat16,
+        infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+    result->copy_from(runtime, host);
+    runtime.syncStream();
+    return result;
+}
+
+std::vector<uint8_t> visual_token_mask(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &positions,
+    const std::vector<size_t> &ranges, size_t seq_len) {
+    if (ranges.size() % 2 != 0) throw std::runtime_error("VideoNSA visual ranges must be flattened start/end pairs");
+    std::vector<uint8_t> in_range(seq_len, 0), mask(seq_len, 0);
+    for (size_t i = 0; i < ranges.size(); i += 2) {
+        if (ranges[i] > ranges[i + 1] || ranges[i + 1] > seq_len)
+            throw std::runtime_error("VideoNSA visual range is outside the packed sequence");
+        std::fill(in_range.begin() + ranges[i], in_range.begin() + ranges[i + 1], uint8_t{1});
+    }
+    const auto shape = positions->shape();
+    if (shape.size() == 2 && shape[0] == 3 && shape[1] == seq_len) {
+        const auto cpu = positions->contiguous(runtime)->to(
+            runtime, infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
+        std::vector<int64_t> p64(3 * seq_len);
+        if (cpu->dtype() == infinilm::runtime::DataType::kInt64) {
+            std::memcpy(p64.data(), cpu->data(), p64.size() * sizeof(int64_t));
+        } else if (cpu->dtype() == infinilm::runtime::DataType::kInt32) {
+            std::vector<int32_t> p32(p64.size());
+            std::memcpy(p32.data(), cpu->data(), p32.size() * sizeof(int32_t));
+            std::transform(p32.begin(), p32.end(), p64.begin(), [](int32_t x) { return static_cast<int64_t>(x); });
+        } else throw std::runtime_error("VideoNSA position_ids must be int32 or int64");
+        for (size_t t = 0; t < seq_len; ++t) {
+            const bool multimodal_position = p64[t] != p64[seq_len + t] || p64[t] != p64[2 * seq_len + t];
+            if (!ranges.empty() && multimodal_position && !in_range[t])
+                throw std::runtime_error("VideoNSA three-axis visual position lies outside visual_token_ranges");
+            mask[t] = static_cast<uint8_t>(multimodal_position && (ranges.empty() || in_range[t]));
+        }
+    } else {
+        throw std::runtime_error("VideoNSA Prefill requires three-axis [3,seq] position_ids to classify visual tokens");
+    }
+    for (size_t t = 0; !ranges.empty() && t < seq_len; ++t) {
+        if (mask[t] && !in_range[t]) throw std::logic_error("VideoNSA position/range mapping mismatch");
+    }
+    return mask;
+}
+
+infinilm::runtime::Tensor token_mask_tensor(
+    infinilm::runtime::Runtime &runtime, const std::vector<uint8_t> &mask,
+    bool invert = false) {
+    std::vector<uint16_t> bf16(mask.size());
+    std::transform(mask.begin(), mask.end(), bf16.begin(), [invert](uint8_t x) {
+        const bool enabled = invert ? !x : x;
+        return enabled ? uint16_t{0x3f80} : uint16_t{0};
+    });
+    return upload_bf16(runtime, {1, mask.size(), 1, 1}, bf16);
+}
+
+#endif
+
 infinilm::runtime::Tensor mean_pool_blocks(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &x, size_t block_size) {
     const size_t seq_len = x->size(0);
     std::vector<infinilm::runtime::Tensor> blocks;
@@ -169,7 +357,7 @@ infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &ru
                                                   size_t num_heads,
                                                   size_t num_kv_heads,
                                                   size_t head_dim,
-                                                  float scale) {
+                                                  float scale, bool causal = false) {
     const size_t seq_len = q->size(0);
     const size_t kv_len = k->size(0);
     const size_t heads_per_group = num_heads / num_kv_heads;
@@ -193,6 +381,22 @@ infinilm::runtime::Tensor grouped_dense_attention(infinilm::runtime::Runtime &ru
             std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{scale},
             std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, scores);
         INFINILM_TRACE_OP(Gemm, scores);
+#ifdef INFINILM_ENABLE_MOORE_VIDEONSA
+        if (causal) {
+            std::vector<uint16_t> mask(seq_len * kv_len, uint16_t{0xff80});
+            for (size_t row = 0; row < seq_len; ++row) {
+                auto first = mask.begin() + row * kv_len;
+                std::fill_n(first, std::min(row + 1, kv_len), uint16_t{0});
+            }
+            auto device_mask = upload_bf16(runtime, {1, seq_len, kv_len}, mask);
+            auto masked = infinilm::runtime::Tensor::empty(runtime, scores->shape(), scores->dtype());
+            execution::submit<infini::ops::Add>(
+                runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), scores, device_mask, masked);
+            scores = std::move(masked);
+        }
+#else
+        (void)causal;
+#endif
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, infini::ops::Softmax::DefaultConfig(runtime.device().type()), scores, std::int64_t{-1}, std::optional<infini::ops::DataType>{}, scores);
         auto out_shape = scores->shape();
@@ -357,6 +561,129 @@ infinilm::runtime::Tensor VideoNSAAttention::forward(const infinilm::runtime::Te
         throw std::runtime_error("VideoNSAAttention: Unexpected position_ids shape");
     }
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+
+#ifdef INFINILM_ENABLE_MOORE_VIDEONSA
+    if (can_use_static_scattered_nsa && runtime.device().type() == infinilm::runtime::Device::Type::kMoore &&
+        batch_size == 1 && seq_len > 1 && seq_len <= 128 * kNsaBlockSize &&
+        num_attention_heads_ == 28 && num_key_value_heads_ == 4 && head_dim_ == 128 &&
+        q->dtype() == infinilm::runtime::DataType::kBFloat16 &&
+        pos_shape == infinilm::runtime::Shape{3, seq_len} && attn_metadata.past_sequence_lengths) {
+        const std::vector<size_t> no_ranges;
+        const auto visual_mask = visual_token_mask(runtime, positions,
+            has_visual_ranges ? *mm_metadata.visual_token_ranges : no_ranges, seq_len);
+        int32_t past_length = -1;
+        if (std::any_of(visual_mask.begin(), visual_mask.end(), [](uint8_t x) { return x != 0; })) {
+            auto past_lengths = attn_metadata.past_sequence_lengths.value()->contiguous(runtime);
+            runtime.memcpyD2H(&past_length, past_lengths->data(), sizeof(past_length));
+        }
+        if (past_length == 0) {
+            auto q_static = q->view({batch_size, seq_len, num_attention_heads_, head_dim_});
+            auto k_static = k->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
+            auto v_static = v->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
+            auto q_flat = q_static->contiguous(runtime)->view({batch_size * seq_len, num_attention_heads_, head_dim_});
+            auto k_flat = k_static->contiguous(runtime)->view({batch_size * seq_len, num_key_value_heads_, head_dim_});
+            auto qk_rope = apply_mrope(runtime, q_flat, k_flat, pos_ids_for_rope,
+                                       mrope_cos_cache_.value(), mrope_sin_cache_.value(),
+                                       head_dim_, mrope_rotary_dim_, mrope_section_, mrope_interleaved_);
+            auto q_rope = qk_rope.first->view({batch_size, seq_len, num_attention_heads_, head_dim_});
+            auto k_rope = qk_rope.second->view({batch_size, seq_len, num_key_value_heads_, head_dim_});
+            auto &kv_cache = forward_context.kv_cache_vec[layer_idx_];
+            auto k_cache_layer = kv_cache->narrow({{0, 0, 1}})->squeeze(0);
+            auto v_cache_layer = kv_cache->narrow({{0, 1, 1}})->squeeze(0);
+            k_cache_layer->narrow({{2, 0, seq_len}})->copy_from(runtime, k_rope->permute({0, 2, 1, 3}));
+            v_cache_layer->narrow({{2, 0, seq_len}})->copy_from(runtime, v_static->permute({0, 2, 1, 3}));
+            auto k_all = k_cache_layer->narrow({{2, 0, seq_len}})->permute({0, 2, 1, 3})->contiguous(runtime);
+            auto v_all = v_cache_layer->narrow({{2, 0, seq_len}})->permute({0, 2, 1, 3})->contiguous(runtime);
+            auto q_all = q_rope->contiguous(runtime);
+            auto visual_gate = token_mask_tensor(runtime, visual_mask);
+            auto q_visual = infinilm::runtime::Tensor::empty(runtime, q_all->shape(), q_all->dtype());
+            constexpr size_t nsa_query_heads = 64;
+            auto q_nsa = infinilm::runtime::Tensor::empty(
+                runtime, {batch_size, seq_len, nsa_query_heads, head_dim_}, q_all->dtype());
+            auto k_nsa = infinilm::runtime::Tensor::empty(runtime, k_all->shape(), k_all->dtype());
+            auto v_nsa = infinilm::runtime::Tensor::empty(runtime, v_all->shape(), v_all->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), q_all, visual_gate, q_visual);
+            expand_video_nsa_heads(runtime, q_visual, q_nsa);
+            infinilm::execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), k_all, visual_gate, k_nsa);
+            infinilm::execution::submit<infini::ops::Mul>(runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), v_all, visual_gate, v_nsa);
+
+            auto dense_heads = grouped_dense_attention(
+                runtime, q_all->squeeze(0), k_all->squeeze(0), v_all->squeeze(0),
+                num_attention_heads_, num_key_value_heads_, head_dim_, scale, true)->unsqueeze(0);
+            auto k_cmp = moore_mean_pool_blocks(runtime, k_nsa->squeeze(0), kNsaBlockSize)->unsqueeze(0);
+            auto v_cmp = moore_mean_pool_blocks(runtime, v_nsa->squeeze(0), kNsaBlockSize)->unsqueeze(0);
+            auto lse = infinilm::runtime::Tensor::empty(
+                runtime, {batch_size, seq_len, nsa_query_heads}, infinilm::runtime::DataType::kFloat32);
+            auto compressed = local_attention(runtime, q_nsa, k_cmp, v_cmp, kNsaBlockSize, scale,
+                                              reinterpret_cast<float *>(lse->data()));
+            auto indices = nsa_importance_topk(runtime, q_nsa, k_cmp, lse, scale);
+            auto selected_raw = nsa_selected_attention(runtime, q_nsa, k_nsa, v_nsa, indices, kNsaBlockSize, scale);
+            auto selected_values = selected_raw->as_strided(
+                {batch_size, seq_len, nsa_query_heads, head_dim_},
+                {static_cast<std::ptrdiff_t>(seq_len * nsa_query_heads * (head_dim_ + 1)),
+                 static_cast<std::ptrdiff_t>(nsa_query_heads * (head_dim_ + 1)),
+                 static_cast<std::ptrdiff_t>(head_dim_ + 1), 1});
+            auto selected_heads = cast_tensor(runtime, selected_values, q_nsa->dtype());
+
+            auto window_heads = local_attention(runtime, q_nsa, k_nsa, v_nsa, 256, scale);
+            auto gate_hidden = g_proj_1_->forward(runtime, hidden_states_mutable);
+            auto gelu_hidden = infinilm::runtime::Tensor::empty(runtime, gate_hidden->shape(), gate_hidden->dtype());
+            infinilm::execution::submit<infini::ops::Gelu>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Gelu::DefaultConfig(runtime.device().type()), gate_hidden, std::string{"none"}, gelu_hidden);
+            auto gates = g_proj_2_->forward(runtime, gelu_hidden)
+                             ->view({batch_size, seq_len, num_attention_heads_, 3})->contiguous(runtime);
+            auto scaled_gates = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
+            auto gate_scale = scalar_tensor(runtime, 1.0f / 0.3f, gates->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                infini::ops::Mul::DefaultConfig(runtime.device().type()), gates, gate_scale, scaled_gates);
+            auto sigmoid_gates = infinilm::runtime::Tensor::empty(runtime, gates->shape(), gates->dtype());
+            infinilm::execution::submit<infini::ops::Sigmoid>(runtime, infini::ops::Sigmoid::DefaultConfig(runtime.device().type()),
+                scaled_gates, sigmoid_gates);
+
+            auto masked_gates = infinilm::runtime::Tensor::empty(runtime, sigmoid_gates->shape(), sigmoid_gates->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), sigmoid_gates, visual_gate, masked_gates);
+            auto nsa_gates = infinilm::runtime::Tensor::empty(
+                runtime, {batch_size, seq_len, nsa_query_heads, 3}, sigmoid_gates->dtype());
+            expand_video_nsa_heads(runtime, masked_gates, nsa_gates);
+
+            infinilm::runtime::Tensor mix;
+            for (size_t component = 0; component < 3; ++component) {
+                auto gate = nsa_gates->narrow({{3, component, 1}})->squeeze(3);
+                auto expanded = gate->contiguous(runtime)->unsqueeze(3);
+                const auto &branch = component == 0 ? compressed : (component == 1 ? selected_heads : window_heads);
+                auto weighted = infinilm::runtime::Tensor::empty(runtime, q_nsa->shape(), q_nsa->dtype());
+                infinilm::execution::submit<infini::ops::Mul>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                    infini::ops::Mul::DefaultConfig(runtime.device().type()), branch, expanded, weighted);
+                if (component == 0) mix = weighted;
+                else {
+                    auto added = infinilm::runtime::Tensor::empty(runtime, q_nsa->shape(), q_nsa->dtype());
+                    infinilm::execution::submit<infini::ops::Add>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+                        infini::ops::Add::DefaultConfig(runtime.device().type()), mix, weighted, added);
+                    mix = std::move(added);
+                }
+            }
+            auto folded = infinilm::runtime::Tensor::empty(runtime, q_all->shape(), mix->dtype());
+            auto visual_out = infinilm::runtime::Tensor::empty(runtime, q_all->shape(), mix->dtype());
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, infini::ops::Add::DefaultConfig(runtime.device().type()),
+                mix->narrow({{2, 0, 28}}), mix->narrow({{2, 28, 28}}), folded);
+            auto half = scalar_tensor(runtime, 0.5f, mix->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), folded, half, visual_out);
+            auto text_gate = token_mask_tensor(runtime, visual_mask, true);
+            auto text_out = infinilm::runtime::Tensor::empty(runtime, q_all->shape(), visual_out->dtype());
+            infinilm::execution::submit<infini::ops::Mul>(
+                runtime, infini::ops::Mul::DefaultConfig(runtime.device().type()), dense_heads, text_gate, text_out);
+            auto combined = infinilm::runtime::Tensor::empty(runtime, q_all->shape(), visual_out->dtype());
+            infinilm::execution::submit<infini::ops::Add>(
+                runtime, infini::ops::Add::DefaultConfig(runtime.device().type()), visual_out, text_out, combined);
+            auto combined_flat = combined->view({batch_size, seq_len, num_attention_heads_ * head_dim_});
+            auto projected = o_proj_->forward(runtime, combined_flat);
+            return projected;
+        }
+    }
+#endif
 
     if (can_use_static_scattered_nsa) {
         auto q_static = q->view({batch_size, seq_len, num_attention_heads_, head_dim_});

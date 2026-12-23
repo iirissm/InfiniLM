@@ -51,6 +51,28 @@ option("deepseek-v4")
     set_description("Build DeepSeek V4 with a Moore MP31 InfiniOps SDK with MATE providers")
 option_end()
 
+option("moore-videonsa")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build VideoNSA with the Moore MP31 attention kernels")
+option_end()
+
+rule("videonsa.musa")
+    set_extensions(".mu")
+    on_buildcmd_file(function (target, batchcmds, sourcefile, opt)
+        local objectfile = target:objectfile(sourcefile)
+        table.insert(target:objectfiles(), objectfile)
+        local compiler = path.join(MUSA_ROOT, "bin", "mcc")
+        assert(os.isfile(compiler), "Moore VideoNSA requires mcc under MUSA_ROOT/bin")
+        batchcmds:mkdir(path.directory(objectfile))
+        batchcmds:vrunv(compiler, {"-x", "musa", "-std=c++17", "-O3", "-fPIC",
+                                  "--offload-arch=mp_31", "-c", sourcefile, "-o", objectfile})
+        batchcmds:add_depfiles(sourcefile, path.join(path.directory(sourcefile), "nsa_local.muh"))
+        batchcmds:set_depmtime(os.mtime(objectfile))
+        batchcmds:set_depcache(target:dependfile(objectfile))
+    end)
+rule_end()
+
 local build_deepseek_v4 = has_config("deepseek-v4")
 local block_fp8_source = "csrc/layers/quantization/block_fp8.cpp"
 
@@ -155,6 +177,11 @@ target("_infinilm")
 
     add_files("csrc/**.cpp|runtime/**.cpp|models/deepseek_v4/**.cpp|cache/deepseek_v4_cache.cpp|layers/quantization/block_fp8.cpp")
     add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    if has_config("moore-videonsa") then
+        add_files("csrc/models/videonsa/nsa_local.mu", {rules = "videonsa.musa"})
+        add_defines("INFINILM_ENABLE_MOORE_VIDEONSA")
+        add_links("musart")
+    end
     if build_deepseek_v4 then
         add_files("csrc/models/deepseek_v4/*.cpp", "csrc/cache/deepseek_v4_cache.cpp", block_fp8_source)
         add_defines("INFINILM_ENABLE_BLOCK_FP8")

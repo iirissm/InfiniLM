@@ -1,0 +1,8 @@
+#pragma once
+#include <cstddef>
+#include <musa_runtime_api.h>
+
+void launch_videonsa_local(const void *q, const void *k, const void *v,
+                          void *out, float *lse, size_t seq, size_t heads,
+                          size_t groups, size_t block_or_window, float scale,
+                          musaStream_t stream);
